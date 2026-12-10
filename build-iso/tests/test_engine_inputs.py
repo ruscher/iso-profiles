@@ -26,7 +26,8 @@ def run_stages(profiles_root, *, args=(), **env):
     dumped = [
         "EDITION", "KERNEL", "MANJARO_BRANCH", "BIGLINUX_BRANCH",
         "BIGCOMMUNITY_BRANCH", "RELEASE_TAG", "WORK_PATH", "BUILD_MIRROR",
-        "BIGLINUX_REPO_HOST", "COMMUNITY_REPO_HOST", "UNIX_TIMESTAMP",
+        "BIGLINUX_REPO_HOST", "COMMUNITY_REPO_HOST", "UNIX_TIMESTAMP", "MESA",
+        "SECUREBOOT",
         "DISTRONAME", "PROFILE_PATH_EDITION", "VOL_ID", "DISTRO_BRANCH",
     ]
     script = (
@@ -69,7 +70,9 @@ def community_profiles(tmp_path):
 def test_the_defaults_are_the_documented_ones(profiles):
     code, values, stderr = run_stages(profiles, EDITION="kde")
     assert code == 0, stderr
-    assert values["KERNEL"] == "lts"
+    assert values["KERNEL"] == "big-lts"
+    assert values["MESA"] == "big"
+    assert values["SECUREBOOT"] == "false"
     assert values["MANJARO_BRANCH"] == "stable"
     assert values["BIGLINUX_BRANCH"] == "stable"
     assert values["BIGCOMMUNITY_BRANCH"] == "stable"
@@ -150,6 +153,9 @@ def test_the_tier_branch_is_the_distributions_own(profiles, distro_env, branch_e
         ({}, "no edition given"),
         ({"EDITION": "nosuchedition"}, "profile not found"),
         ({"EDITION": "kde", "MANJARO_BRANCH": "nope"}, "unknown Manjaro branch"),
+        ({"EDITION": "kde", "MESA": "nvidia"}, "MESA must be big or manjaro"),
+        ({"EDITION": "kde", "SECUREBOOT": "yes"}, "SECUREBOOT must be true or false"),
+        ({"EDITION": "kde", "SECUREBOOT": "true", "KERNEL": "lts"}, "SECUREBOOT needs a Big kernel"),
         ({"EDITION": "kde", "BIGLINUX_BRANCH": "unstable"}, "unknown BigLinux branch"),
         ({"EDITION": "kde", "BIGCOMMUNITY_BRANCH": "nope"}, "unknown BigCommunity branch"),
         ({"EDITION": "kde", "BUILD_MIRROR": "ftp://example.org"}, "must be an http(s) URL"),
@@ -164,6 +170,13 @@ def test_bad_input_is_rejected_with_a_message(profiles, env, message):
     code, _, stderr = run_stages(profiles, **env)
     assert code != 0
     assert message in stderr
+
+
+@pytest.mark.parametrize("kernel", ["big", "big73"])
+def test_secureboot_takes_big_kernels(profiles, kernel):
+    code, values, stderr = run_stages(profiles, EDITION="kde", SECUREBOOT="true", KERNEL=kernel)
+    assert code == 0, stderr
+    assert values["SECUREBOOT"] == "true"
 
 
 def test_a_checkout_with_no_profile_directory_is_rejected(tmp_path):
@@ -210,3 +223,84 @@ def test_sourcing_the_engine_runs_no_build():
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "sourced"
+
+
+@pytest.mark.parametrize("files,accepted", [
+    (["pamac-12.1.0-176-x86_64.pkg.tar.zst"], True),
+    (["pamac-12.1.0-176-x86_64.pkg.tar"], True),
+    (["pamac-12.1.0-176-x86_64.pkg.tar.zst.sig"], False),
+    ([], False),
+])
+def test_a_local_repository_needs_a_package(profiles, tmp_path, files, accepted):
+    local = tmp_path / "local"
+    local.mkdir()
+    for name in files:
+        (local / name).write_bytes(b"x")
+    code, _, stderr = run_stages(profiles, args=("kde",), LOCAL_REPO=str(local))
+    assert (code == 0) == accepted, stderr
+
+
+def test_a_relative_local_repository_is_refused(profiles):
+    code, _, stderr = run_stages(profiles, args=("kde",), LOCAL_REPO="local")
+    assert code != 0
+    assert "LOCAL_REPO" in stderr
+
+
+def test_local_database_is_built_over_copies(exec_tmp_path):
+    # A stub repo-add records its arguments: the database is built over renamed
+    # copies, never in LOCAL_REPO, and repo-add is told to keep the newer build.
+    local = exec_tmp_path / "local"
+    local.mkdir()
+    for name in ("pamac-1.10-1-x86_64.pkg.tar.zst", "pamac-1.9-1-x86_64.pkg.tar.zst",
+                 "pamac-1.10-1-x86_64.pkg.tar.zst.sig"):
+        (local / name).write_bytes(name.encode())
+    stage = exec_tmp_path / "stage"
+    bin_dir = exec_tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "repo-add"
+    stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$REPO_ADD_ARGS"\n', encoding="utf-8")
+    stub.chmod(0o755)
+    script = (f'source "{ENGINE}"\nLOCAL_REPO="{local}"\nLOCAL_REPO_STAGE="{stage}"\n'
+              "stage_local_repo\n")
+    proc = subprocess.run(["bash", "-c", script], check=False, capture_output=True, text=True,
+                          env={"PATH": f"{bin_dir}:/usr/bin:/bin", "REPO_ADD_ARGS": str(exec_tmp_path / "args")})
+    assert proc.returncode == 0, proc.stderr
+    arguments = (exec_tmp_path / "args").read_text(encoding="utf-8").splitlines()
+    assert "--prevent-downgrade" in arguments
+    assert arguments[arguments.index("--prevent-downgrade") + 1] == f"{stage}/biglinux-local.db.tar.gz"
+    assert sorted(path.name for path in stage.iterdir()) == [
+        "local-pamac-1.10-1-x86_64.pkg.tar.zst",
+        "local-pamac-1.9-1-x86_64.pkg.tar.zst",
+    ]
+    assert sorted(path.name for path in local.iterdir()) == [
+        "pamac-1.10-1-x86_64.pkg.tar.zst",
+        "pamac-1.10-1-x86_64.pkg.tar.zst.sig",
+        "pamac-1.9-1-x86_64.pkg.tar.zst",
+    ]
+
+
+def test_a_dangling_package_link_is_refused(profiles, tmp_path):
+    # build-local.sh mounts only the directory: a link out of it dangles there,
+    # and skipping it would ship the published build under a LOCAL name.
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / "kept-1-1-x86_64.pkg.tar.zst").write_bytes(b"x")
+    (local / "gone-1-1-x86_64.pkg.tar.zst").symlink_to(tmp_path / "missing.pkg.tar.zst")
+    code, _, stderr = run_stages(profiles, args=("kde",), LOCAL_REPO=str(local))
+    assert code != 0
+    assert "gone-1-1" in stderr
+
+
+def test_a_local_repository_inside_the_stage_is_refused(profiles, tmp_path):
+    # The stage is emptied before the copy: the packages would go with it.
+    stage = tmp_path / "stage"
+    local = stage / "packages"
+    local.mkdir(parents=True)
+    (local / "pamac-1-1-x86_64.pkg.tar.zst").write_bytes(b"x")
+    script = (f'source "{ENGINE}"\nLOCAL_REPO_STAGE="{stage}"\n'
+              'read_inputs kde\nvalidate_inputs\n')
+    proc = subprocess.run(["fakeroot", "bash", "-c", script], check=False, capture_output=True, text=True,
+                          env={"PATH": "/usr/bin:/bin", "HOME": str(profiles), "PROFILES_ROOT": str(profiles),
+                               "LOCAL_REPO": str(local)})
+    assert proc.returncode != 0
+    assert "must not lie in" in proc.stderr

@@ -28,6 +28,9 @@ every graphical application it ships. The tests read the accessibility tree
 instead of comparing screenshots, so a new theme never needs new reference
 images. See [openqa/README.md](openqa/README.md).
 
+To test a change locally, start with [CONTRIBUTING.md](CONTRIBUTING.md): an
+application package is tried in a running VM, without building an ISO.
+
 ## Yes, you can build your own
 
 Let us get the intimidating part out of the way: **building a custom Linux
@@ -185,7 +188,8 @@ sources/
 │   ├── profile.conf                hostname, live user, services
 │   └── overlays/root/ desktop/ live/   files shipped as-is
 └── editions/
-    ├── kde/                      Desktop-add + special-commands.sh
+    ├── kde/                      Desktop-add, Root-add + special-commands.sh
+    │   └── overlays/root/ live/      KDE's own files, copied by special-commands.sh
     └── xivastudio/               same, plus its own trims
 ```
 
@@ -225,10 +229,12 @@ There is always one. `Packages-Desktop` has no Manjaro base of its own, so
 `Desktop-add` is **written over it** rather than appended to it.
 
 That is not the whole story either: `editions/kde/special-commands.sh` then
-grafts four sections copied verbatim out of Manjaro's own KDE profile —
-`## Printing`, `## Xorg Server and Graphics`, `## Xorg Input Drivers` and
-`## Misc`. Which means `xorg-server` and the entire printing stack are *not* in
-`Desktop-add`, they arrive from upstream.
+grafts three sections copied out of Manjaro's own KDE profile — `## Printing`,
+`## Graphics` and `## Misc`, without the `libva-mesa-driver` names. Which means
+the Intel VA-API drivers and `mesa-utils` are *not* in `Desktop-add`, they
+arrive from upstream; Mesa's VA-API driver ships in `mesa` itself. The
+edition logs in with `plasma-login-manager`, so no X server is installed:
+X11 programs run under `xorg-xwayland`.
 
 So before you conclude "this package is missing" and add it: look in
 `special-commands.sh` first. It is probably already there, twice.
@@ -246,10 +252,12 @@ Paths relative to `sources/`.
 | Add a package to every edition | `common/Root-add` |
 | Drop a Manjaro package from every edition | `common/Root-remove` |
 | Change a KDE desktop package | `editions/kde/Desktop-add` |
+| Add a package to KDE only (XivaStudio also gets KDE's desktop list) | `editions/kde/Root-add` |
 | Change a live-session-only package | `common/Live-add` / `common/Live-remove` |
 | Change a driver package | `common/Mhwd-add` / `common/Mhwd-remove` |
 | Ship a file in the installed system | `common/overlays/root/` |
 | Ship a file only in the live session | `common/overlays/live/` |
+| Ship a file in KDE only | `editions/kde/overlays/root/` (or `live/`) |
 | Add an edition | new dir in `editions/` with `Desktop-add`, then list it in `editions` in the workflow |
 
 Then: push → wait for the bot commit → build an ISO. In that order.
@@ -291,7 +299,7 @@ stage-by-stage walkthrough and the troubleshooting table are in
 > [!NOTE]
 > **`KERNEL` is a placeholder, not a package.**
 > `build-iso/build-iso.sh` expands `KERNEL-nvidia-580xx` into
-> `linux618-nvidia-580xx` (or `linux-xanmod-nvidia-580xx`) for the kernel being
+> `linux618-nvidia-580xx` (or `linux-big72-nvidia-580xx`) for the kernel being
 > built. Leave it as `KERNEL`. Helpfully "fixing" it to a real version pins the
 > ISO to that kernel until someone notices.
 

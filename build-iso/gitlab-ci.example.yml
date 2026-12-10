@@ -12,7 +12,8 @@ build-iso:
   timeout: 4h
   variables:
     EDITION: kde          # profile to build
-    KERNEL: lts           # oldlts | lts | latest | xanmod | xanmod-lts
+    KERNEL: big-lts       # big-lts | big | big<series> | lts | latest | oldlts
+    SECUREBOOT: "true"    # the signed loader; a Big kernel only
     MANJARO_BRANCH: stable
     BIGLINUX_BRANCH: stable
   script:

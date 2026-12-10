@@ -19,7 +19,7 @@ ENGINE = SCRIPTS / "build-iso.sh"
 
 
 def published_name(edition, manjaro_branch, distro_branch, *, release_tag="2026-07-31",
-                   kernel="lts", kernel_name="618", distroname="biglinux", pkgs=""):
+                   kernel="lts", kernel_name="618", distroname="biglinux", pkgs="", local_repo=""):
     # Assigned after the source: the engine declares KERNEL_NAME="" at the top,
     # so an environment value set before it would be wiped.
     script = f"""
@@ -47,6 +47,7 @@ def published_name(edition, manjaro_branch, distro_branch, *, release_tag="2026-
             "IN_KERNEL_NAME": kernel_name,
             "WORK_PATH": "/work",
             "PKGS": str(pkgs),
+            "LOCAL_REPO": local_repo,
         },
     )
     assert proc.returncode == 0, proc.stderr
@@ -97,22 +98,8 @@ def test_the_name_keeps_the_date_when_the_tag_carries_a_time():
     )
 
 
-def test_a_xanmod_version_is_read_back_from_the_package_list(tmp_path):
-    pkgs = tmp_path / "built-pkgs.txt"
-    pkgs.write_text("linux-xanmod 7.1.4-1\n", encoding="utf-8")
-
-    name = published_name("xivastudio", "stable", "stable", kernel="xanmod",
-                          kernel_name="-xanmod", pkgs=pkgs)
-
-    assert name == "xivastudio_2026-07-31_xanmod71.iso"
-
-
-def test_a_linux_big_version_is_read_back_from_the_package_list(tmp_path):
-    pkgs = tmp_path / "built-pkgs.txt"
-    pkgs.write_text("linux-big 7.2.7-2\nlinux-big-headers 7.2.7-2\n", encoding="utf-8")
-
-    name = published_name("cinnamon", "stable", "stable", kernel="big",
-                          kernel_name="-big", distroname="bigcommunity", pkgs=pkgs)
+def test_big_iso_is_named_by_its_series():
+    name = published_name("cinnamon", "stable", "stable", kernel="big", kernel_name="-big72")
 
     assert name.endswith("_2026-07-31_big72.iso")
 
@@ -121,3 +108,12 @@ def test_bigcommunity_names_itself():
     assert published_name("kde", "stable", "stable", distroname="bigcommunity") == (
         "bigcommunity_2026-07-31_k618.iso"
     )
+
+
+@pytest.mark.parametrize("distro,expected", [
+    ("stable", "biglinux_LOCAL_2026-07-31_k618.iso"),
+    ("testing", "biglinux_LOCAL_TESTING_2026-07-31_k618.iso"),
+])
+def test_an_iso_with_local_packages_says_so(distro, expected):
+    # Its packages were never published, so it must not pass for a release.
+    assert published_name("kde", "stable", distro, local_repo="/build/local-repo") == expected

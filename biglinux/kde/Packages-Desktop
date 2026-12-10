@@ -2,11 +2,9 @@
 big-parental-controls
 qbittorrent
 big-preload
-kfind
 kdialog
 pavucontrol-qt
 kscreen
-wacomtablet
 plasma-thunderbolt
 kio-gdrive
 mintstick
@@ -19,6 +17,14 @@ kde-servicemenus-officeconverter
 libwebp-utils
 big-audio-converter
 big-video-converter
+big-audio-player
+big-video-player
+big-hardware-info
+big-network-info
+big-system-config
+bigrecorder
+ashypass
+bignetscreen
 rustdesk-bin
 kdegraphics-mobipocket
 gtk3
@@ -30,8 +36,6 @@ bigcontrolcenter
 rootactions-servicemenu-biglinux
 biglinux-session-and-themes
 biglinux-themes-gui
-sddm-theme-biglinux
-sddm-xorg-failsafe
 libreoffice-fresh
 libreoffice-fresh-pt-br
 brave-browser
@@ -49,19 +53,15 @@ gufw
 ## Connect Packages
 kamera
 
-## Package management
-pamac-tray-icon-plasma
-
 ## Display manager
-sddm
-sddm-kcm
+plasma-login-manager
+plasma-login-manager-theme-biglinux
 
 ## Plasma
 plasma-keyboard
 bluedevil
 kde-gtk-config
 kdeplasma-addons
-kgamma
 kinfocenter
 kmenuedit
 kscreenlocker
@@ -104,10 +104,6 @@ kwalletmanager
 gwenview
 gparted
 spectacle
-smplayer
-smplayer-themes
-mpv
-strawberry # VLC replaced by smplayer and strawberry, like a old times
 geoclue # Night Light automatic location mode
 gocryptfs # plasma-vault, for new vaults
 hspell # sonnet
@@ -139,28 +135,21 @@ resources
 ## Flatpak support
 libpamac-flatpak-plugin
 flatpak-kcm  # ou flatseal
+
+# Real-time scheduling for PipeWire's audio threads, through D-Bus activation
+rtkit
+
+## Password keepers, AVR programmers and maker boards, in place of AUR udev packages
+# Hardware wallets need none: systemd's hardware wallet database covers them
+big-udev-rules
 ## Printing
 >extra manjaro-printer
 
-## Xorg Server and Graphics
+## Graphics
 >multilib lib32-libva-intel-driver
->multilib lib32-libva-mesa-driver
 libva-intel-driver
-libva-mesa-driver
 mesa-utils
 >multilib lib32-mesa-utils
-numlockx
-xdg-user-dirs
-xorg-server
-xorg-twm
-xorg-xinit
-xorg-xkill
-xorg-mkfontscale
-
-## Xorg Input Drivers
-xf86-input-elographics
-xf86-input-evdev
-xf86-input-libinput
 
 ## Misc
 

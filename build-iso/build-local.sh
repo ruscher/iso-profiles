@@ -12,11 +12,18 @@
 #   ./build-iso/build-local.sh -m testing -b testing kde
 #
 # Usage: build-local.sh [options] <edition> [kernel]
-#   kernel: oldlts | lts (default) | latest | xanmod | xanmod-lts | big (bigcommunity)
+#   kernel: big-lts (default, the long-term series) | big (the current series) |
+#           big<series> (big73) | lts | latest | oldlts
 #   -m <branch>   Manjaro branch: stable (default) | testing | unstable
 #   -b <branch>   BigLinux branch: stable (default) | testing
 #   -c <branch>   BigCommunity branch: stable (default) | testing
 #   -t            add [community-testing] above the BigLinux repositories (biglinux)
+#   -d <driver>   video driver: big (default, mesa-big) | manjaro (Manjaro's mesa)
+#   -s            boot through the signed Secure Boot loader (the default for a
+#                 Big kernel)
+#   -u            boot through the unsigned GRUB of manjaro-tools instead
+#   -l <dir>      packages built here (makepkg's output in DIR) above every
+#                 repository; the ISO name carries _LOCAL, a test build only
 #   -o <dir>      output directory (default: ./output)
 #   -i <image>    container image (default depends on the distribution)
 #
@@ -35,14 +42,18 @@ usage() {
     exit "${1:-0}"
 }
 
-manjaroBranch=stable biglinuxBranch=stable communityBranch=stable communityTesting=false
-outputDir="$PWD/output" image=""
-while getopts 'm:b:c:to:i:h' opt; do
+manjaroBranch=stable biglinuxBranch=stable communityBranch=stable communityTesting=false mesa=big unsigned=false
+outputDir="$PWD/output" image="" localRepo="" localRequested=false
+while getopts 'm:b:c:td:sul:o:i:h' opt; do
     case "$opt" in
         m) manjaroBranch=$OPTARG ;;
         b) biglinuxBranch=$OPTARG ;;
         c) communityBranch=$OPTARG ;;
         t) communityTesting=true ;;
+        d) mesa=$OPTARG ;;
+        s) unsigned=false ;;
+        u) unsigned=true ;;
+        l) localRepo=$OPTARG localRequested=true ;;
         o) outputDir=$OPTARG ;;
         i) image=$OPTARG ;;
         h) usage ;;
@@ -51,7 +62,12 @@ while getopts 'm:b:c:to:i:h' opt; do
 done
 shift $((OPTIND - 1))
 edition="${1:-}"
-kernel="${2:-lts}"
+kernel="${2:-big-lts}"
+# The signed loader starts only a Big kernel.
+secureboot=false
+if [[ $unsigned == false && $kernel == big* ]]; then
+    secureboot=true
+fi
 [[ -n "$edition" ]] || usage 1
 
 # Same detection the engine does, to pick the default container image.
@@ -69,16 +85,35 @@ else
     image="${image:-docker.io/xivastudio/biglinux_build_package:latest}"
 fi
 
-if command -v podman &>/dev/null; then
-    engine=podman
-elif command -v docker &>/dev/null; then
+# Docker first: its daemon runs as root. Rootless podman cannot mount devtmpfs
+# in the chroots buildiso creates, so it is used only as root.
+if command -v docker &>/dev/null; then
     engine=docker
+elif command -v podman &>/dev/null; then
+    ((EUID == 0)) || die "podman must run as root to build an ISO: use sudo, or install docker"
+    engine=podman
 else
     die "neither podman nor docker found"
 fi
 
 mkdir -p "$outputDir"
 outputDir=$(cd "$outputDir" && pwd)
+
+# The engine reads the directory and writes nothing to it.
+localArguments=()
+if [[ "$localRequested" == true ]]; then
+    [[ -d "$localRepo" ]] || die "no such directory: '$localRepo'"
+    localRepo=$(cd "$localRepo" && pwd)
+    found=false
+    for file in "$localRepo"/*.pkg.tar*; do
+        if [[ -f "$file" && "$file" != *.sig ]]; then
+            found=true
+            break
+        fi
+    done
+    [[ "$found" == true ]] || die "no package in $localRepo"
+    localArguments=(-v "$localRepo:/build/local-repo:ro" -e LOCAL_REPO=/build/local-repo)
+fi
 
 # Work on a copy: the engine edits the profile files in place.
 #
@@ -93,26 +128,53 @@ outputDir=$(cd "$outputDir" && pwd)
 copyParent=$(cd "$profilesRoot/.." && pwd)
 [[ -w "$copyParent" ]] || copyParent="${TMPDIR:-/tmp}"
 tmpDir=$(mktemp -d "$copyParent/.build-iso-local.XXXXXX")
-trap 'rm -rf "$tmpDir"' EXIT
+# The engine stages files into the copy as root, which this user cannot delete:
+# the container's root removes what is left, an interrupted build included.
+container=build-iso-local-$$
+remove_copy() {
+    # An interrupted client can leave the build running: it goes first. After a
+    # normal end there is no such container, which rm reports as a failure.
+    "$engine" rm -f "$container" &>/dev/null || true
+    rm -rf "$tmpDir" 2>/dev/null && return
+    "$engine" run --rm --user 0:0 -v "$tmpDir:/copy" "$image" rm -rf /copy/iso-profiles
+    rm -rf "$tmpDir"
+}
+trap remove_copy EXIT
 echo "==> Copying the checkout to $tmpDir (your clone stays clean)"
-cp -a "$profilesRoot" "$tmpDir/iso-profiles"
+# Without the output directory: it holds every ISO built so far, gigabytes the
+# engine never reads.
+mkdir "$tmpDir/iso-profiles"
+tar -C "$profilesRoot" --exclude=./output --exclude="./${outputDir#"$profilesRoot"/}" -cf - . |
+    tar -C "$tmpDir/iso-profiles" -xf -
 
-echo "==> Building $distroname/$edition (kernel=$kernel) with $engine using $image"
+echo "==> Building $distroname/$edition (kernel=$kernel mesa=$mesa secureboot=$secureboot) with $engine using $image"
 echo "==> The first build downloads a lot; expect 1-2 hours in total."
 # --user 0:0 because both build images declare USER builduser, and the engine
 # needs root: it patches manjaro-tools under /usr/lib and chroots into the
 # images it builds. Without it the build stops at the engine's first check,
 # after pulling the whole image. The GitHub workflow gets root from the
 # container job, and gitrepo passes the same flag.
-"$engine" run --rm --privileged --user 0:0 \
+#
+# The work and cache directories are anonymous volumes, as in gitrepo: buildiso
+# stacks overlay mounts there, and the container's own overlay root cannot be
+# an overlay upperdir. --rm removes the volumes with the container.
+#
+# --cpu-shares 2 is cgroup cpu.weight 1: the build keeps every idle core and
+# yields them to whatever the person is using.
+"$engine" run --rm --name "$container" --privileged --user 0:0 --cpu-shares 2 \
+    --mount type=volume,destination=/var/lib/manjaro-tools/buildiso \
+    --mount type=volume,destination=/var/cache/manjaro-tools/iso \
     -v "$tmpDir/iso-profiles:/build/iso-profiles" \
     -v "$outputDir:/build/output" \
+    "${localArguments[@]}" \
     -e EDITION="$edition" \
     -e KERNEL="$kernel" \
     -e MANJARO_BRANCH="$manjaroBranch" \
     -e BIGLINUX_BRANCH="$biglinuxBranch" \
     -e BIGCOMMUNITY_BRANCH="$communityBranch" \
     -e COMMUNITY_TESTING="$communityTesting" \
+    -e MESA="$mesa" \
+    -e SECUREBOOT="$secureboot" \
     -e WORK_PATH=/build/output \
     "$image" \
     bash /build/iso-profiles/build-iso/build-iso.sh

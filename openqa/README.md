@@ -22,7 +22,7 @@ a real regression and fails the gate.
 | `applications-0` … `applications-3` | BIOS | every graphical desktop entry of the live ISO, split in four shards |
 | `live` | BIOS | live session only; local use, not part of the gate |
 
-The installed-system modules check SDDM login, the lock screen and an
+The installed-system modules check Plasma Login, the lock screen and an
 authorization prompt with Orca, system health, security posture (reported, not
 blocking) and the installed applications listed under `critical` in the policy. GRUB is not tested on its own: if it is broken,
 nothing boots and the first module times out.
@@ -59,9 +59,10 @@ openqa/production/run-plan.sh \
 
 A UEFI plan also needs `--uefi-code` and `--uefi-vars` (OVMF without Secure
 Boot). The host needs Docker and a usable `/dev/kvm`, and the run fails if QEMU
-did not use KVM. The results directory needs room for the guest disk, HDDSIZEGB
-plus a fifth, so 48 GiB for the default 40. `run-plan.sh --list` prints the
-plans CI turns into its job matrix.
+did not use KVM. isotovideo refuses to start when the guest disk (HDDSIZEGB)
+would leave less than both 50 GiB and a fifth of the results filesystem free,
+so 90 GiB free always suffices for the default 40. `run-plan.sh --list` prints
+the plans CI turns into its job matrix.
 
 The password is read from a file mounted read-only into the container. It is
 never a job variable, because `isotovideo` writes `vars.json` unredacted and
@@ -207,8 +208,8 @@ unlocks it with the password typed at the lock screen, then asks polkit for an
 administrator authorization on behalf of the graphical session and dismisses
 the agent's dialog with Escape. Orca has to speak on both screens.
 
-The SDDM greeter is not covered: its QML greeter publishes no accessibility
-tree, so there is nothing for Orca to read there.
+The Plasma Login greeter is not covered: the login module types the password
+without Orca.
 
 ## Task tests (opt-in)
 
@@ -256,9 +257,9 @@ integration test (`integration/accessible_smoke.py`), which CI runs under Xvfb.
 
 The gate does not certify the system for screen-reader users. It proves that
 Orca speaks in every tested program and system screen, not that what it says is
-right or enough to work with. It does not test Orca on the SDDM greeter, error
+right or enough to work with. It does not test Orca on the login greeter, error
 recovery, audible output or braille. The boot, login and installer modules
-target the KDE Plasma and SDDM profiles; the application smoke test reads only
+target the KDE Plasma and Plasma Login profiles; the application smoke test reads only
 the desktop entries and is not tied to KDE. Testing with blind users is still
 needed.
 

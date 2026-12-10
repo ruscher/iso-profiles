@@ -33,6 +33,7 @@ scriptDir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # no other signal that main()'s stage order is load-bearing: move collect_output
 # above run_build and the failure is an empty file name, not an error.
 KERNEL_NAME=""    # set by resolve_kernel; read by configure_profile, run_build, collect_output
+KERNEL_META=""    # set by resolve_kernel for big and big-lts; read by select_kernel_packages
 ISO_BASENAME=""   # set by collect_output; read by main's closing message
 
 msg() { printf '\n==> %s\n' "$*"; }
@@ -80,12 +81,19 @@ repo_section() {
 
 BIGLINUX_DEFAULT_HOST="packages.biglinux.com.br"
 
-# [biglinux-priority] holds the BigLinux builds of packages Manjaro also has. pacman
-# takes a package from the first section that has it, so this section has to sit
-# above Manjaro's [core]; appended after it, it would never win.
-priority_section_first() {
+# [biglinux-priority] holds the BigLinux builds of packages Manjaro also has, and
+# [biglinux-local] the packages built on this machine. pacman takes a package from
+# the first section that has it, so both sit above Manjaro's [core], local first;
+# appended after it, they would never win.
+sections_above_core() {
     local config_file="$1" section
     section="$(mktemp)"
+    # Optional: makepkg signs nothing unless asked. Every published repository
+    # keeps PackageRequired.
+    if [[ -n "${LOCAL_REPO:-}" ]]; then
+        printf '[biglinux-local]\nSigLevel = Optional\nServer = file://%s\n\n' \
+            "$LOCAL_REPO_STAGE" >>"$section"
+    fi
     repo_section "$section" biglinux-priority "$BIGLINUX_REPO_HOST"
     if grep -q '^\[core\]' "$config_file"; then
         awk -v block="$section" '
@@ -125,8 +133,14 @@ read_inputs() {
     EDITION="${EDITION:-${1:-}}"
     [[ -n "$EDITION" ]] || die "no edition given (e.g.: bash build-iso/build-iso.sh kde)"
 
-    # A selector; resolve_kernel turns it into linux612, linux-xanmod or linux-big.
-    KERNEL="${KERNEL:-lts}"
+    # A selector; resolve_kernel turns it into linux612 or linux-big72.
+    KERNEL="${KERNEL:-big-lts}"
+    # The video driver: big is mesa-big, from the BigLinux repositories;
+    # manjaro keeps the profile's Manjaro mesa.
+    MESA="${MESA:-big}"
+    # true: the ISO boots through big-secureboot-live's signed chain, which
+    # starts only a kernel signed with the BigLinux key, so a Big one.
+    SECUREBOOT="${SECUREBOOT:-false}"
     MANJARO_BRANCH="${MANJARO_BRANCH:-stable}"
     # testing is inserted above stable, not instead of it.
     BIGLINUX_BRANCH="${BIGLINUX_BRANCH:-stable}"
@@ -135,6 +149,9 @@ read_inputs() {
     # build and in the installed system. Testing alone, without community-stable
     # or community-extra -- community-keyring is published in testing for this.
     COMMUNITY_TESTING="${COMMUNITY_TESTING:-false}"
+    # A directory of packages built on this machine, put above every repository.
+    # The ISO name carries _LOCAL: what it holds was never published.
+    LOCAL_REPO="${LOCAL_REPO:-}"
     RELEASE_TAG="${RELEASE_TAG:-$(date +%Y-%m-%d)}"
     WORK_PATH="${WORK_PATH:-$PROFILES_ROOT/output}"
 
@@ -231,6 +248,25 @@ validate_inputs() {
         true | false) ;;
         *) die "COMMUNITY_TESTING must be true or false: $COMMUNITY_TESTING" ;;
     esac
+    case "$MESA" in
+        big | manjaro) ;;
+        *) die "MESA must be big or manjaro: $MESA" ;;
+    esac
+    case "$SECUREBOOT" in
+        true | false) ;;
+        *) die "SECUREBOOT must be true or false: $SECUREBOOT" ;;
+    esac
+    [[ "$SECUREBOOT" == "false" || "$KERNEL" == big* ]] \
+        || die "SECUREBOOT needs a Big kernel: the signed GRUB starts no other"
+    if [[ -n "$LOCAL_REPO" ]]; then
+        [[ "$LOCAL_REPO" == /* && -d "$LOCAL_REPO" ]] \
+            || die "LOCAL_REPO must be an absolute directory: $LOCAL_REPO"
+        # stage_local_repo empties the stage first.
+        case "$(realpath -- "$LOCAL_REPO")/" in
+            "$LOCAL_REPO_STAGE"/*) die "LOCAL_REPO must not lie in $LOCAL_REPO_STAGE: $LOCAL_REPO" ;;
+        esac
+        local_packages >/dev/null
+    fi
     # A bigcommunity build already has the whole community set; its testing is
     # BIGCOMMUNITY_BRANCH=testing, and a second [community-testing] would be a
     # database pacman refuses to register.
@@ -254,6 +290,72 @@ kernel_org_longterm() {
         | sed 's/\.//g' | sed -n "${1}p"
 }
 
+# Prints the version (with epoch) of a package in a pacman database file, where
+# each package is a directory <name>-<version>-<release>.
+database_package_version() {
+    local database="$1" package="$2" listing
+    listing=$(tar -tf "$database")
+    awk -F/ -v pkg="$package" '
+        {
+            name = $1
+            sub(/-[^-]*-[^-]*$/, "", name)
+            if (name != pkg) next
+            version = substr($1, length(pkg) + 2)
+            sub(/-[^-]*$/, "", version)
+            print version
+            found = 1
+            exit
+        }
+        END { exit !found }' <<<"$listing"
+}
+
+fetch_biglinux_database() {
+    local section="$1" output="$2"
+    curl -fsS -o "$output" "https://$BIGLINUX_REPO_HOST/$section/x86_64/$section.db"
+}
+
+# The version of a BigLinux package in the build's branch: a testing build
+# sees [biglinux-testing] above [biglinux-stable], as its pacman.conf does.
+biglinux_package_version() {
+    local package="$1" database section status=1 file
+    # Packages built here win over every repository in the build, so their
+    # version is the one the ISO gets.
+    if [[ -n "${LOCAL_REPO:-}" ]]; then
+        local versions=()
+        while IFS= read -r file; do
+            # .PKGINFO comes first in a package, so --occurrence stops reading
+            # there. pkgver = 7.3-1: the version without its release, as below.
+            versions+=("$(tar --occurrence=1 -xOf "$file" .PKGINFO | awk -F' = ' -v want="$package" '
+                $1 == "pkgname" { name = $2 }
+                $1 == "pkgver" { version = $2; sub(/-[^-]*$/, "", version) }
+                END { if (name == want) print version }')")
+        done < <(local_packages)
+        # The newest build, as the local repository stages it: epoch first,
+        # then the version.
+        local newest
+        newest=$(printf '%s\n' "${versions[@]}" | awk -F: 'NF { print (NF > 1 ? $0 : "0:" $0) }' |
+            sort -t: -k1,1n -k2,2V | tail -n 1)
+        if [[ -n $newest ]]; then
+            printf '%s\n' "${newest#0:}"
+            return 0
+        fi
+    fi
+    local sections=(biglinux-stable)
+    if [[ "$BIGLINUX_BRANCH" == "testing" ]]; then
+        sections=(biglinux-testing biglinux-stable)
+    fi
+    database=$(mktemp)
+    for section in "${sections[@]}"; do
+        fetch_biglinux_database "$section" "$database" || die "cannot download the $section database"
+        if database_package_version "$database" "$package"; then
+            status=0
+            break
+        fi
+    done
+    rm -f "$database"
+    return "$status"
+}
+
 resolve_kernel() {
     msg "Resolving kernel selector: $KERNEL"
     case "$KERNEL" in
@@ -265,23 +367,40 @@ resolve_kernel() {
             KERNEL_NAME=$(curl -fsS https://raw.githubusercontent.com/biglinux/linux-latest/stable/PKGBUILD \
                 | awk -F= '/^kernelver=/{print $2}')
             ;;
-        xanmod | xanmod-lts)
-            # BigLinux packages these as linux-xanmod / linux-xanmod-lts, with
-            # the same module set the placeholders expand to. The version is
-            # only known after the build, from the .pkgs list.
-            KERNEL_NAME="-${KERNEL}"
-            ;;
         big)
-            # The BigCommunity kernel, linux-big, with its linux-big-* modules
-            # for the placeholders. It is published in the community
-            # repositories, which only a bigcommunity build has.
-            [[ "$DISTRONAME" == "bigcommunity" ]] \
-                || die "kernel selector big needs a bigcommunity build: linux-big is in the community repositories"
-            KERNEL_NAME="-big"
+            # linux-big is the meta package of the current series (1:7.3 ->
+            # linux-big73), linux-big-lts below that of the long-term one. The
+            # ISO installs the meta packages, so an installed system moves to
+            # the next series of its kind by updating; the series names the
+            # kernel manjaro-tools boots.
+            local version
+            if ! version=$(biglinux_package_version linux-big); then
+                die "linux-big not found in the BigLinux $BIGLINUX_BRANCH repositories"
+            fi
+            version=${version#*:}
+            KERNEL_NAME="-big${version//./}"
+            KERNEL_META=linux-big
             ;;
-        *) die "unsupported kernel selector: $KERNEL (use oldlts, lts, latest, xanmod, xanmod-lts or big)" ;;
+        big-lts)
+            local version
+            if ! version=$(biglinux_package_version linux-big-lts); then
+                die "linux-big-lts not found in the BigLinux $BIGLINUX_BRANCH repositories"
+            fi
+            version=${version#*:}
+            KERNEL_NAME="-big${version//./}"
+            KERNEL_META=linux-big-lts
+            ;;
+        big[0-9]*)
+            # One series, named after its package: big73 -> linux-big73.
+            [[ "$KERNEL" =~ ^big[0-9]+$ ]] || die "unsupported kernel selector: $KERNEL"
+            if ! biglinux_package_version "linux-$KERNEL" >/dev/null; then
+                die "linux-$KERNEL not found in the BigLinux $BIGLINUX_BRANCH repositories"
+            fi
+            KERNEL_NAME="-$KERNEL"
+            ;;
+        *) die "unsupported kernel selector: $KERNEL (use big-lts, big, big<series>, lts, latest or oldlts)" ;;
     esac
-    [[ "$KERNEL_NAME" =~ ^[0-9][0-9][0-9]?$ || "$KERNEL_NAME" == -xanmod* || "$KERNEL_NAME" == -big ]] \
+    [[ "$KERNEL_NAME" =~ ^[0-9][0-9][0-9]?$ || "$KERNEL_NAME" =~ ^-big[0-9]+$ ]] \
         || die "could not resolve '$KERNEL' to a kernel version (got: '$KERNEL_NAME')"
     msg "Kernel package: linux${KERNEL_NAME}"
 }
@@ -310,7 +429,7 @@ prepare_host() {
         archiso btrfs-progs calamares calamares-tools cdrkit \
         manjaro-tools-base-git manjaro-tools-iso-git \
         manjaro-tools-pkg-git manjaro-tools-yaml-git \
-        mkinitcpio mktorrent squashfs-tools
+        mkinitcpio mktorrent patch squashfs-tools
 
     msg "Installing the pacman keyrings"
     rm -rf /tmp/biglinux-key
@@ -336,8 +455,13 @@ prepare_host() {
     # Loop and optical device nodes needed by mksquashfs/xorriso. A container
     # image ships no device nodes, and every one of these may already exist
     # when the runner passes the host's /dev through -- hence `|| true`.
+    # losetup takes the first free loop device, which on a host whose loop
+    # devices are all busy is one created during the build: nodes go past the
+    # ones the host has, with room for the few the build holds at once.
     mknod -m 660 /dev/sr0 b 11 0 2>/dev/null || true
-    for i in $(seq 0 7); do
+    local host_loops
+    host_loops=$(find /sys/class/block -maxdepth 1 -name 'loop[0-9]*' | wc -l)
+    for i in $(seq 0 $((host_loops + 7))); do
         mknod -m 660 "/dev/loop$i" b 7 "$i" 2>/dev/null || true
     done
     mknod -m 660 /dev/loop-control c 10 237 2>/dev/null || true
@@ -370,6 +494,45 @@ EOF
 }
 
 #--- build repositories -------------------------------------------------------
+
+# The package files in LOCAL_REPO, one per line; their signatures are not packages.
+# A symlink to a file outside it dangles in the container, which mounts only it.
+local_packages() {
+    local file found=false
+    for file in "$LOCAL_REPO"/*.pkg.tar*; do
+        [[ "$file" != *.sig ]] || continue
+        if [[ -L "$file" && ! -e "$file" ]]; then
+            die "LOCAL_REPO links to a package outside it: $file"
+        fi
+        [[ -f "$file" ]] || continue
+        printf '%s\n' "$file"
+        found=true
+    done
+    [[ "$found" == true ]] || die "LOCAL_REPO holds no package: $LOCAL_REPO"
+}
+
+# Where the build reads LOCAL_REPO from: a path a file:// URL needs no escaping for.
+LOCAL_REPO_STAGE=/var/cache/biglinux-local
+
+# A fresh database over copies, so LOCAL_REPO is never written to. The copies are
+# renamed: a published package with the same file name, already in pacman's cache,
+# would otherwise be taken for this one and fail its checksum.
+stage_local_repo() {
+    local file listing
+    local -a packages
+    listing=$(local_packages)
+    mapfile -t packages <<<"$listing"
+    rm -rf "$LOCAL_REPO_STAGE"
+    mkdir -p "$LOCAL_REPO_STAGE"
+    for file in "${packages[@]}"; do
+        # Readable by pacman's unprivileged download user, whatever umask built it.
+        install -m 0644 -- "$file" "$LOCAL_REPO_STAGE/local-${file##*/}"
+    done
+    # Two builds of one package in the directory: the newer one wins, whichever
+    # name sorts first.
+    repo-add -q --prevent-downgrade "$LOCAL_REPO_STAGE/biglinux-local.db.tar.gz" \
+        "$LOCAL_REPO_STAGE"/local-*
+}
 
 # Also written into the profile's own pacman.conf, so the order lives here only.
 append_community_repos() {
@@ -408,17 +571,12 @@ append_installed_repos() {
 # the package, so this order is why testing wins and stable still answers.
 append_build_repos() {
     local config_file="$1"
-    # Set only by development pipelines. First, so it outranks everything below.
-    if [[ -n "${UNSTABLE_REPO_MIRROR:-}" ]]; then
-        server_section "$config_file" "bigiborg-${UNSTABLE_REPO_NAME:-}" \
-            "https://$UNSTABLE_REPO_MIRROR/\$arch"
-    fi
     # The BigLinux builds of packages Manjaro also has (it replaced the old
     # update-stable). Both distributions build with it, above Manjaro's [core]
     # so it wins; until it was here, biglinux got it from the profile's
     # user-repos.conf instead -- see configure_build_repos for why that had to
     # stop.
-    priority_section_first "$config_file"
+    sections_above_core "$config_file"
     if [[ "$DISTRONAME" == "bigcommunity" ]]; then
         append_community_repos "$config_file"
     elif [[ "${COMMUNITY_TESTING:-false}" == "true" ]]; then
@@ -430,6 +588,9 @@ append_build_repos() {
 configure_build_repos() {
     msg "Adding $DISTRONAME repositories to the build pacman configuration"
     local conf
+    if [[ -n "$LOCAL_REPO" ]]; then
+        stage_local_repo
+    fi
     for conf in /usr/share/manjaro-tools/pacman-default.conf \
         /usr/share/manjaro-tools/pacman-multilib.conf; do
         append_build_repos "$conf"
@@ -458,6 +619,52 @@ configure_build_repos() {
     sed -i 's/256K/1024K/g' /usr/lib/manjaro-tools/util-iso.sh
 }
 
+#--- Secure Boot --------------------------------------------------------------
+
+# big-secureboot-live (biglinux/big-kernel) holds the ISO's signed EFI chain:
+# shim, MokManager, the BigLinux GRUB and its certificate. Only the build host installs it.
+SECUREBOOT_LIVE=/usr/share/big-secureboot-live
+
+install_secureboot_loader() {
+    msg "Installing the ISO's Secure Boot loader (big-secureboot-live)"
+    pacman --config /usr/share/manjaro-tools/pacman-default.conf \
+        -Sy --needed --noconfirm big-secureboot-live
+    local file
+    for file in BOOTX64.EFI mmx64.efi grubx64.efi big-secureboot.der; do
+        [[ -f "$SECUREBOOT_LIVE/$file" ]] || die "big-secureboot-live installed no $SECUREBOOT_LIVE/$file"
+    done
+}
+
+# manjaro-tools' prepare_grub builds an unsigned bootx64.efi twice, in the ISO's
+# /efi/boot and in efi.img, the partition the firmware reads. Both become the
+# loader above, and efi.img grows from 4M to hold it (shim, MokManager and a
+# GRUB that carries its fonts).
+use_secureboot_loader() {
+    local boot="$1"
+    assert_present 'grub-mkimage .*-o ${efi}/${img} ' "$boot"
+    assert_present 'grub-mkimage .*-o ${mnt}/efi/boot/${img} ' "$boot"
+    assert_present 'local size=4M ' "$boot"
+    sed -i \
+        -e 's|grub-mkimage .*-o \(${efi}\)/${img} .*|copy_secureboot_loader \1 ${img}|' \
+        -e 's|grub-mkimage .*-o \(${mnt}/efi/boot\)/${img} .*|copy_secureboot_loader \1 ${img}|' \
+        -e 's|local size=4M |local size=16M |' "$boot"
+    # Unquoted heredoc: SECUREBOOT_LIVE is written in, the arguments are not.
+    cat >>"$boot" <<LOADER
+
+# Added by BigLinux build-iso.sh
+copy_secureboot_loader() {
+    install -m644 "$SECUREBOOT_LIVE/BOOTX64.EFI" "\$1/\$2"
+    install -m644 "$SECUREBOOT_LIVE/mmx64.efi" "$SECUREBOOT_LIVE/grubx64.efi" \\
+        "$SECUREBOOT_LIVE/big-secureboot.der" "\$1/"
+}
+LOADER
+    assert_absent 'grub-mkimage .*-o ${efi}/' "$boot"
+    assert_absent 'grub-mkimage .*-o ${mnt}/efi/' "$boot"
+    assert_present 'copy_secureboot_loader ${efi} ${img}' "$boot"
+    assert_present 'copy_secureboot_loader ${mnt}/efi/boot ${img}' "$boot"
+    assert_present 'local size=16M ' "$boot"
+}
+
 #--- manjaro-tools patches ----------------------------------------------------
 
 # Image cleanups run on rootfs, desktopfs and livefs. Unlike upstream's
@@ -484,18 +691,23 @@ mkiso_build_iso_cleanups() {
     # ignoring the dependency that pulled it in. Same as the previous
     # generator (talesam/build-iso), which is where this was lost.
     #
-    # A missing package is normal, not an error: each list is applied to every
-    # image, and a package removed from the rootfs is already gone in the
-    # desktopfs built on top of it.
+    # A missing package is normal, not an error: a list names packages a
+    # profile may or may not pull in.
     local remove_dir="$cpath/var/lib/packages-remove"
     if [[ -d "$remove_dir" ]]; then
-        local remove_file package
+        local remove_file package installed
+        # By exact name: pacman -Qi also answers for a package that provides
+        # the name, such as game-devices-udev for nintendo-udev, which must stay.
+        if ! installed=$(chroot "$cpath" pacman -Qq); then
+            echo "[CLEANUP] could not list the installed packages"
+            return 1
+        fi
         for remove_file in "$remove_dir"/*-remove; do
             [[ -f "$remove_file" ]] || continue
             echo "[CLEANUP] applying $(basename "$remove_file")"
             while read -r package _; do
                 [[ -n "$package" && "$package" != \#* ]] || continue
-                if chroot "$cpath" pacman -Qi "$package" &> /dev/null; then
+                if grep -Fxq -- "$package" <<< "$installed"; then
                     echo "[CLEANUP] removing $package"
                     chroot "$cpath" pacman -Rdd --noconfirm "$package" &> /dev/null ||
                         echo "[CLEANUP] could not remove $package"
@@ -507,6 +719,14 @@ mkiso_build_iso_cleanups() {
     fi
 
     rm -rf "$cpath/usr/share/doc"/* 2> /dev/null
+
+    # The chroot leaves an empty /etc/localtime behind as a bind mount point;
+    # systemd then warns that it is not a link to a time zone. A missing one
+    # is worse: systemd-firstboot stops the boot on the console to ask for a
+    # zone. The image runs on UTC until the setup wizard sets the zone.
+    if [[ -f "$cpath/etc/localtime" && ! -L "$cpath/etc/localtime" && ! -s "$cpath/etc/localtime" ]]; then
+        ln -sf ../usr/share/zoneinfo/UTC "$cpath/etc/localtime"
+    fi
 
     local libreoffice_path="$cpath/usr/lib/libreoffice/share/config"
     if [[ -d "$libreoffice_path" ]]; then
@@ -595,7 +815,7 @@ patch_manjaro_tools() {
     sed -i "s|profile_dir=.*|profile_dir=\"$PROFILE_PATH_EDITION\"|" "$iso"
 
     # The profile decides the kernel; manjaro-tools' own check reads a digit
-    # out of the package name and would reject linux-xanmod.
+    # out of the package name and would reject linux-big72.
     sed -i '/\${iso_kernel}/s/^/#/' "$iso"
 
     # Live volume label; must match the misolabel set in configure_profile.
@@ -604,15 +824,35 @@ patch_manjaro_tools() {
     sed -i "s/iso_label=.*/iso_label=${VOL_ID}/" "$iso"
     assert_present "iso_label=${VOL_ID}" "$iso"
 
-    # Enable plymouth and kms in the live initrd.
-    sed -i 's/keyboard keymap/keyboard keymap kms plymouth/g' /usr/share/manjaro-tools/mkinitcpio.conf
-    assert_present 'kms plymouth' /usr/share/manjaro-tools/mkinitcpio.conf
+    # The menu's memory test on UEFI: manjaro-tools copies only the BIOS
+    # binary, and the live image's memtest86+-efi carries the EFI one.
+    local boot=/usr/lib/manjaro-tools/util-iso-boot.sh
+    assert_present 'cp [$]1/boot/memtest86+/memtest.bin [$]2/memtest$' "$boot"
+    sed -i '/cp $1\/boot\/memtest86+\/memtest.bin $2\/memtest$/a\    cp $1/boot/memtest86+/memtest86x64.efi $2/memtest-efi' "$boot"
+    assert_present 'memtest86x64.efi [$]2/memtest-efi' "$boot"
+
+    # Live initrd: plymouth draws on the firmware framebuffer (simpledrm), and
+    # the GPU drivers load from the root image. GRUB reads the initrd through
+    # the firmware, slowly on USB sticks: kms and miso_kms add every DRM driver
+    # and their firmware (nouveau alone brings 108 MB), and the PXE hooks every
+    # network driver, for boot modes the menu does not offer.
+    # zstd -19 is 2 MB larger than xz -9 and unpacks eight times faster.
+    sed -i -e 's/^HOOKS=.*/HOOKS=(base udev miso_shutdown miso miso_loop_mnt modconf block filesystems keyboard keymap plymouth)/' \
+        -e 's/^COMPRESSION=.*/COMPRESSION="zstd"\nCOMPRESSION_OPTIONS=(-19)/' \
+        /usr/share/manjaro-tools/mkinitcpio.conf
+    assert_present 'keymap plymouth)' /usr/share/manjaro-tools/mkinitcpio.conf
+    assert_present 'COMPRESSION_OPTIONS=(-19)' /usr/share/manjaro-tools/mkinitcpio.conf
 
     add_image_cleanups "$image" "$iso"
     keep_release_identity "$image"
 
     # manjaro-live-setup must produce a usable live home (see the script).
     bash "$scriptDir/patch-live-setup.sh"
+
+    # Persistent live sessions, on Ventoy or on a labelled partition. buildiso
+    # copies this hook into the initramfs (prepare_initcpio).
+    patch --batch --fuzz=0 --no-backup-if-mismatch /etc/initcpio/hooks/miso "$scriptDir/miso-persistence.patch"
+    assert_present '_mnt_persistent' /etc/initcpio/hooks/miso
 }
 
 #--- profile configuration ----------------------------------------------------
@@ -632,13 +872,14 @@ patch_manjaro_tools() {
 #      is the step that catches a package pulled in as a dependency, and the
 #      only reason `vim` ever leaves the image.
 #
-# The lists travel to step 2 inside root-overlay, the way the previous
-# generator (talesam/build-iso) carried them. Both halves were lost when the
-# build moved into this engine; only the first one is visible in a profile, so
+# The lists travel to step 2 inside the overlay of the image that installs
+# their packages, the way the previous generator (talesam/build-iso) carried
+# them: each image's cleanup applies what it finds and deletes it, and the next
+# image is built on top of the cleaned one. Both halves were lost when the build
+# moved into this engine; only the first one is visible in a profile, so
 # restoring it alone still shipped vim.
 apply_profile_removals() {
-    local remove_file target list
-    local staging="$PROFILE_PATH_EDITION/root-overlay/var/lib/packages-remove"
+    local remove_file target list overlay
 
     for remove_file in Root-remove Live-remove Mhwd-remove Desktop-remove; do
         list="$PROFILE_PATH_EDITION/$remove_file"
@@ -646,8 +887,13 @@ apply_profile_removals() {
 
         # Every list is staged, including one whose Packages-* file does not
         # exist: what it names may still be installed as a dependency.
+        case $remove_file in
+            Desktop-remove) overlay=desktop-overlay ;;
+            Live-remove) overlay=live-overlay ;;
+            *) overlay=root-overlay ;;
+        esac
         msg "Staging $remove_file for post-install removal"
-        install -Dm644 "$list" "$staging/$remove_file"
+        install -Dm644 "$list" "$PROFILE_PATH_EDITION/$overlay/var/lib/packages-remove/$remove_file"
 
         target="$PROFILE_PATH_EDITION/Packages-${remove_file%-remove}"
         if [[ ! -f "$target" ]]; then
@@ -752,6 +998,40 @@ add_community_testing_to_profile() {
     fi
 }
 
+# Replaces the profile's Manjaro mesa, after the package lists are assembled.
+swap_mesa() {
+    # Off by default; the TKG mesa swap of the old latest ISOs. The local
+    # generator (gitrepo / Build ISO GUI) never does this, so it stays behind a
+    # flag that only a pipeline sets. Only the latest kernel ever shipped it,
+    # and that is decided here rather than by each caller. Where it applies it
+    # takes the place of MESA.
+    local mesa_tkg=false
+    if [[ "${MESA_TKG:-false}" == "true" ]]; then
+        if [[ "$KERNEL" == "latest" ]]; then
+            mesa_tkg=true
+        else
+            msg "MESA_TKG ignored: no TKG mesa build for kernel selector $KERNEL"
+        fi
+    fi
+
+    # Either mesa replaces the stock one: adding the packages is not enough, the
+    # stock mesa consumers have to go or pacman hits a conflict in the chroot.
+    # mesa-big and lib32-mesa-big provide and conflict with Manjaro's mesa and
+    # every driver split out of it, so each profile line naming one goes.
+    if [[ "$mesa_tkg" == "true" ]]; then
+        msg "Swapping mesa for the TKG builds"
+        printf '\nmesa-tkg-stable\nlib32-mesa-tkg-stable\n' >>"$PROFILE_PATH_EDITION/Packages-Root"
+        sed -i '/libva-mesa/d' "$PROFILE_PATH_EDITION/Packages-Desktop" \
+            "$PROFILE_PATH_EDITION/Packages-Mhwd"
+        sed -i '/vulkan-swrast/d' "$PROFILE_PATH_EDITION/Packages-Desktop"
+    elif [[ "$MESA" == "big" ]]; then
+        msg "Swapping mesa for mesa-big"
+        sed -i -E '/^(>[[:alnum:]_]+[[:space:]]+)?(lib32-)?(mesa|mesa-libgl|libva-mesa-driver|vulkan-(intel|radeon|nouveau|virtio|swrast|mesa-layers|mesa-implicit-layers))[[:space:]]*(#.*)?$/d' \
+            "$PROFILE_PATH_EDITION"/Packages-*
+        printf '\nmesa-big\nlib32-mesa-big\n' >>"$PROFILE_PATH_EDITION/Packages-Root"
+    fi
+}
+
 configure_profile() {
     # The installed system of a community ISO gets its repositories from the
     # shared pacman.conf, when the profile layout ships one.
@@ -786,27 +1066,16 @@ configure_profile() {
         add_community_testing_to_profile
     fi
 
-    # Off by default; the TKG mesa swap of the old latest/xanmod ISOs. The local
-    # generator (gitrepo / Build ISO GUI) never does this, so it stays behind a
-    # flag that only a pipeline sets. Only the bleeding-edge kernels ever
-    # shipped it, and which those are is decided here rather than by each caller.
-    #
-    # TKG mesa replaces the stock one: adding the packages is not enough, the
-    # stock mesa consumers have to go or pacman hits a file conflict in the chroot.
-    if [[ "${MESA_TKG:-false}" == "true" ]]; then
-        case "$KERNEL" in
-            latest | xanmod | xanmod-lts)
-                msg "Swapping mesa for the TKG builds"
-                printf '\nmesa-tkg-stable\nlib32-mesa-tkg-stable\n' >>"$PROFILE_PATH_EDITION/Packages-Root"
-                sed -i '/libva-mesa/d' "$PROFILE_PATH_EDITION/Packages-Desktop" \
-                    "$PROFILE_PATH_EDITION/Packages-Mhwd"
-                sed -i '/vulkan-swrast/d' "$PROFILE_PATH_EDITION/Packages-Desktop"
-                ;;
-            *) msg "MESA_TKG ignored: no TKG mesa build for kernel selector $KERNEL" ;;
-        esac
+    swap_mesa
+
+    # The installer enables big-secureboot where the firmware has Secure Boot
+    # on, without a network (biglinux-livecd's secureboot-install), and
+    # removes it elsewhere.
+    if [[ "$SECUREBOOT" == "true" ]]; then
+        printf '\nbig-secureboot\n' >>"$PROFILE_PATH_EDITION/Packages-Root"
     fi
 
-    # After the package lists have been assembled (MESA_TKG above appends to
+    # After the package lists have been assembled (the mesa swap above appends to
     # Packages-Root) and before the kernel placeholders are filled.
     apply_profile_removals
 
@@ -831,17 +1100,7 @@ configure_profile() {
     sed -i "s/label=.*/label=${VOL_ID}/" "$PROFILE_PATH_EDITION/profile.conf"
     assert_present "label=${VOL_ID}" "$PROFILE_PATH_EDITION/profile.conf"
 
-    msg "Selecting kernel linux${KERNEL_NAME} in the package lists"
-    local pkg_file
-    for pkg_file in "$PROFILE_PATH_EDITION"/Packages-*; do
-        # Drop any kernel the profile hardcodes, then fill the KERNEL
-        # placeholders (KERNEL, KERNEL-headers, KERNEL-nvidia, ...).
-        sed -i '/^linux[0-9]/d; /^linux-latest/d' "$pkg_file"
-        sed -i "s/^KERNEL\b/linux${KERNEL_NAME}/" "$pkg_file"
-    done
-    # Every placeholder must be gone: a leftover literal "KERNEL" line makes
-    # pacman fail deep inside the chroot, an hour into the build.
-    assert_absent '^KERNEL' "$PROFILE_PATH_EDITION"/Packages-*
+    select_kernel_packages
 
     msg "Writing /etc/big-release"
     local release_file="$PROFILE_PATH_EDITION/root-overlay/etc/big-release"
@@ -852,6 +1111,36 @@ configure_profile() {
         echo "EDITION=$EDITION"
         echo "UNIX_TIMESTAMP=$UNIX_TIMESTAMP"
     } >>"$release_file"
+}
+
+select_kernel_packages() {
+    msg "Selecting kernel linux${KERNEL_NAME} in the package lists"
+    local pkg_file
+    for pkg_file in "$PROFILE_PATH_EDITION"/Packages-*; do
+        # Drop any kernel the profile hardcodes, then fill the KERNEL
+        # placeholders (KERNEL, KERNEL-headers, KERNEL-nvidia, ...).
+        sed -i '/^linux[0-9]/d; /^linux-latest/d' "$pkg_file"
+        # The Big kernels have no nvidia-470xx module: its lines would name a
+        # package no repository has, and its tools a driver that cannot load.
+        if [[ $KERNEL_NAME == -big* ]]; then
+            sed -i '/470xx/d' "$pkg_file"
+        fi
+        # The driver step installs a module for the series it finds installed,
+        # so its own repository holds series packages, never meta packages.
+        if [[ -n $KERNEL_META && ${pkg_file##*/} != Packages-Mhwd ]]; then
+            # The series is listed too, so the installed system has it
+            # explicitly installed from the start and keeps it when the meta
+            # package moves on.
+            sed -i -e "s/^KERNEL$/${KERNEL_META}\nlinux${KERNEL_NAME}/" \
+                -e "s/^KERNEL-headers$/${KERNEL_META}-headers\nlinux${KERNEL_NAME}-headers/" \
+                -e "s/^KERNEL\b/${KERNEL_META}/" "$pkg_file"
+        else
+            sed -i "s/^KERNEL\b/linux${KERNEL_NAME}/" "$pkg_file"
+        fi
+    done
+    # Every placeholder must be gone: a leftover literal "KERNEL" line makes
+    # pacman fail deep inside the chroot, an hour into the build.
+    assert_absent '^KERNEL' "$PROFILE_PATH_EDITION"/Packages-*
 }
 
 #--- build and output ---------------------------------------------------------
@@ -893,20 +1182,18 @@ collect_output() {
         # branch name cannot silently produce a nameless tier.
         *) die "no ISO tier for $MANJARO_BRANCH/$REQUESTED_BRANCH" ;;
     esac
+    if [[ -n "${LOCAL_REPO:-}" ]]; then
+        tier="_LOCAL${tier}"
+    fi
 
     iso_path=$(find /var/cache/manjaro-tools/iso -type f -name '*.iso' | head -n1)
     pkgs_path=$(find /var/cache/manjaro-tools/iso -type f -name '*-pkgs.txt' | head -n1)
     [[ -n "$iso_path" ]] || die "buildiso finished but produced no ISO"
 
     # The kernel id is always the last _-separated token of the ISO name:
-    # k612, k71, xanmod71, xanmodlts71, big72 (the version read from the .pkgs list).
-    if [[ "$KERNEL_NAME" == -xanmod* || "$KERNEL_NAME" == -big ]]; then
-        local xan_ver
-        [[ -n "$pkgs_path" ]] || die "no .pkgs list to read the ${KERNEL} version from"
-        xan_ver=$(awk -v pkg="linux${KERNEL_NAME}" \
-            '$1 == pkg {split($2, a, "."); print a[1] a[2]; exit}' "$pkgs_path")
-        [[ -n "$xan_ver" ]] || die "linux${KERNEL_NAME} not found in $pkgs_path"
-        kernel_suffix="${KERNEL//-/}${xan_ver}"
+    # k612, k71 or big72.
+    if [[ "$KERNEL_NAME" == -big* ]]; then
+        kernel_suffix="${KERNEL_NAME#-}"
     else
         kernel_suffix="k${KERNEL_NAME}"
     fi
@@ -928,11 +1215,15 @@ main() {
     validate_inputs
 
     local start=$SECONDS
-    msg "Building $DISTRONAME/$EDITION (kernel=$KERNEL manjaro=$MANJARO_BRANCH ${DISTRONAME}=$DISTRO_BRANCH community-testing=$COMMUNITY_TESTING)"
+    msg "Building $DISTRONAME/$EDITION (kernel=$KERNEL manjaro=$MANJARO_BRANCH ${DISTRONAME}=$DISTRO_BRANCH community-testing=$COMMUNITY_TESTING mesa=$MESA secureboot=$SECUREBOOT)"
     resolve_kernel
     prepare_host
     configure_build_repos
     patch_manjaro_tools
+    if [[ "$SECUREBOOT" == "true" ]]; then
+        install_secureboot_loader
+        use_secureboot_loader /usr/lib/manjaro-tools/util-iso-boot.sh
+    fi
     configure_profile
     run_build
     collect_output
